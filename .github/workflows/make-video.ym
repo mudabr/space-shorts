@@ -1,0 +1,62 @@
+name: make-video
+
+on:
+  push:
+    paths:
+      - "scripts/*.txt"
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Script file to render, e.g. scripts/2026-12-01-1.txt"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core
+          pip install "edge-tts>=7.0.0" requests
+
+      - name: Find the script
+        id: find
+        env:
+          INPUT_SCRIPT: ${{ github.event.inputs.script }}
+        run: |
+          if [ -n "$INPUT_SCRIPT" ]; then
+            F="$INPUT_SCRIPT"
+          else
+            F=$(git diff --name-only HEAD~1 HEAD -- 'scripts/*.txt' | head -n1)
+          fi
+          echo "Script: $F"
+          echo "file=$F" >> "$GITHUB_OUTPUT"
+
+      - name: Render the video
+        env:
+          SCRIPT_FILE: ${{ steps.find.outputs.file }}
+        run: python render.py "$SCRIPT_FILE"
+
+      - name: Publish as a release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SCRIPT_FILE: ${{ steps.find.outputs.file }}
+        run: |
+          NAME=$(basename "$SCRIPT_FILE" .txt)
+          gh release delete "video-$NAME" --yes --cleanup-tag || true
+          gh release create "video-$NAME" "out/$NAME.mp4" \
+            --title "$(cat out/$NAME.title.txt)" \
+            --notes "$(cat out/$NAME.tags.txt)"
