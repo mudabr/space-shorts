@@ -4,6 +4,8 @@ import random
 import re
 import subprocess
 import sys
+import time
+import urllib.parse
 
 import edge_tts
 import requests
@@ -19,6 +21,10 @@ QUERIES = [
     "hubble", "stars", "comet", "aurora", "sun", "milky way", "webb telescope",
 ]
 
+STYLE = ("flat 2D cartoon illustration, thick black outlines, bright vivid colors, "
+         "simple friendly shapes, animated infographic style, space theme, "
+         "no text, no letters, no words, no watermark")
+
 
 def run(args):
     r = subprocess.run(args, capture_output=True, text=True)
@@ -32,6 +38,15 @@ def run(args):
 def read_script(path):
     raw = open(path, encoding="utf-8").read().strip()
     parts = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+    scenes = []
+    kept = []
+    for p in parts:
+        if p.upper().startswith("SCENES:"):
+            lines = p.split("\n")[1:]
+            scenes = [l.strip(" -*\t") for l in lines if l.strip(" -*\t")]
+        else:
+            kept.append(p)
+    parts = kept
     title = parts[0].split("\n")[0].strip()
     if len(parts) >= 3:
         tags = parts[-1]
@@ -39,7 +54,7 @@ def read_script(path):
     else:
         tags = "#Shorts #space #universe"
         body = " ".join(parts[1:])
-    return title, " ".join(body.split()), tags
+    return title, " ".join(body.split()), tags, scenes
 
 
 async def make_voice(text, mp3_path):
@@ -114,28 +129,56 @@ def nasa_clip(query, dest, used):
     return False
 
 
-def main(script_path):
-    name = os.path.splitext(os.path.basename(script_path))[0]
-    os.makedirs("work", exist_ok=True)
-    os.makedirs("out", exist_ok=True)
+def gen_image(prompt, dest, seed):
+    q = urllib.parse.quote(f"{prompt}, {STYLE}")
+    url = (f"https://image.pollinations.ai/prompt/{q}"
+           f"?width=1080&height=1920&nologo=true&model=flux&seed={seed}")
+    for attempt in range(3):
+        try:
+            r = requests.get(url, timeout=180)
+            ctype = r.headers.get("content-type", "")
+            if r.status_code == 200 and ctype.startswith("image") and len(r.content) > 20000:
+                with open(dest, "wb") as f:
+                    f.write(r.content)
+                return True
+            print("Image attempt", attempt + 1, "status", r.status_code, ctype)
+        except Exception as e:
+            print("Image attempt", attempt + 1, "error", e)
+        time.sleep(12)
+    return False
 
-    title, body, tags = read_script(script_path)
-    print("Title:", title)
-    print("Words:", len(body.split()))
 
-    mp3 = f"work/{name}.mp3"
-    cues = asyncio.run(make_voice(body, mp3))
-    dur = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                     "-of", "csv=p=0", mp3]).strip())
-    print("Voice seconds:", round(dur, 1))
+def cartoon_segments(scenes, dur, rng):
+    images = []
+    for i, prompt in enumerate(scenes[:NUM_CLIPS]):
+        dest = f"work/img{i + 1}.jpg"
+        if gen_image(prompt, dest, rng.randint(1, 999999)):
+            images.append(dest)
+            print("Image", len(images), "ok")
+        elif images:
+            images.append(images[-1])
+            print("Image failed, reusing previous")
+        time.sleep(3)
+    if len(images) < 3:
+        return None
+    seg = dur / len(images)
+    frames = int(seg * 30) + 2
+    segs = []
+    for i, img in enumerate(images):
+        if i % 2 == 0:
+            z = "min(1+0.0009*on,1.22)"
+        else:
+            z = "max(1.22-0.0009*on,1)"
+        vf = (f"scale=2160:3840,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+              f"d={frames}:s=1080x1920:fps=30,format=yuv420p")
+        out = f"work/seg{i}.mp4"
+        run(["ffmpeg", "-y", "-i", img, "-vf", vf, "-t", f"{seg:.3f}", "-an",
+             "-c:v", "libx264", "-preset", "medium", "-crf", "18", out])
+        segs.append(out)
+    return segs
 
-    have_captions = False
-    if cues:
-        n = write_captions(cues, "work/captions.srt")
-        have_captions = n > 0
-    print("Caption cues:", len(cues))
 
-    rng = random.Random(name)
+def nasa_segments(dur, rng):
     queries = QUERIES[:]
     rng.shuffle(queries)
     used, clips = set(), []
@@ -165,6 +208,39 @@ def main(script_path):
              "-filter_complex", fc, "-map", "[v]", "-c:v", "libx264", "-preset", "medium",
              "-crf", "18", out])
         segs.append(out)
+    return segs
+
+
+def main(script_path):
+    name = os.path.splitext(os.path.basename(script_path))[0]
+    os.makedirs("work", exist_ok=True)
+    os.makedirs("out", exist_ok=True)
+
+    title, body, tags, scenes = read_script(script_path)
+    print("Title:", title)
+    print("Words:", len(body.split()))
+    print("Scene prompts:", len(scenes))
+
+    mp3 = f"work/{name}.mp3"
+    cues = asyncio.run(make_voice(body, mp3))
+    dur = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                     "-of", "csv=p=0", mp3]).strip())
+    print("Voice seconds:", round(dur, 1))
+
+    have_captions = False
+    if cues:
+        n = write_captions(cues, "work/captions.srt")
+        have_captions = n > 0
+    print("Caption cues:", len(cues))
+
+    rng = random.Random(name)
+    segs = None
+    if scenes:
+        segs = cartoon_segments(scenes, dur, rng)
+        if segs is None:
+            print("Cartoon images failed, falling back to NASA footage")
+    if segs is None:
+        segs = nasa_segments(dur, rng)
 
     with open("work/list.txt", "w") as f:
         for s in segs:
@@ -175,8 +251,8 @@ def main(script_path):
     final = f"out/{name}.mp4"
     cmd = ["ffmpeg", "-y", "-i", "work/joined.mp4", "-i", mp3]
     if have_captions:
-        style = (f"FontName={FONT},FontSize=64,Bold=1,PrimaryColour=&H00FFFFFF,"
-                 "OutlineColour=&H00000000,Outline=5,Alignment=2,MarginV=420")
+        style = (f"FontName={FONT},FontSize=70,Bold=1,PrimaryColour=&H0000F0FF,"
+                 "OutlineColour=&H00000000,Outline=6,Alignment=2,MarginV=420")
         cmd += ["-vf", f"subtitles=work/captions.srt:original_size=1080x1920:force_style='{style}'"]
     cmd += ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k", "-shortest", final]
