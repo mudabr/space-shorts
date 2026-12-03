@@ -148,6 +148,20 @@ def gen_image(prompt, dest, seed):
     return False
 
 
+def motion(i, frames):
+    # Four different camera moves so the video does not feel like a slideshow.
+    cy = "ih/2-(ih/zoom/2)"
+    cx = "iw/2-(iw/zoom/2)"
+    kind = i % 4
+    if kind == 0:
+        return "min(1+0.0009*on,1.22)", cx, cy
+    if kind == 1:
+        return "max(1.22-0.0009*on,1)", cx, cy
+    if kind == 2:
+        return "1.2", f"(iw-iw/zoom)*on/{frames}", cy
+    return "1.2", f"(iw-iw/zoom)*(1-on/{frames})", cy
+
+
 def cartoon_segments(scenes, dur, rng):
     images = []
     for i, prompt in enumerate(scenes[:NUM_CLIPS]):
@@ -163,13 +177,11 @@ def cartoon_segments(scenes, dur, rng):
         return None
     seg = dur / len(images)
     frames = int(seg * 30) + 2
+    offset = rng.randint(0, 3)
     segs = []
     for i, img in enumerate(images):
-        if i % 2 == 0:
-            z = "min(1+0.0009*on,1.22)"
-        else:
-            z = "max(1.22-0.0009*on,1)"
-        vf = (f"scale=2160:3840,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        z, x, y = motion(i + offset, frames)
+        vf = (f"scale=2160:3840,zoompan=z='{z}':x='{x}':y='{y}':"
               f"d={frames}:s=1080x1920:fps=30,format=yuv420p")
         out = f"work/seg{i}.mp4"
         run(["ffmpeg", "-y", "-i", img, "-vf", vf, "-t", f"{seg:.3f}", "-an",
@@ -211,6 +223,25 @@ def nasa_segments(dur, rng):
     return segs
 
 
+def make_music(dur, path):
+    # A soft, original ambient pad made from simple tones (no copyright issues).
+    d = f"{dur + 1:.2f}"
+    out_start = max(dur - 2, 0)
+    cmd = ["ffmpeg", "-y"]
+    for freq in (110, 164.81, 220, 329.63):
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency={freq}:duration={d}"]
+    cmd += ["-filter_complex",
+            "[0:a][1:a][2:a][3:a]amix=inputs=4:normalize=0,volume=0.9,"
+            f"tremolo=f=0.2:d=0.5,lowpass=f=700,afade=t=in:d=2,afade=t=out:st={out_start:.2f}:d=2[m]",
+            "-map", "[m]", path]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print("Music generation failed, continuing without music")
+        print(r.stderr[-800:])
+        return False
+    return True
+
+
 def main(script_path):
     name = os.path.splitext(os.path.basename(script_path))[0]
     os.makedirs("work", exist_ok=True)
@@ -248,13 +279,30 @@ def main(script_path):
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/list.txt", "-c", "copy",
          "work/joined.mp4"])
 
+    music = "work/music.wav"
+    have_music = make_music(dur, music)
+
     final = f"out/{name}.mp4"
     cmd = ["ffmpeg", "-y", "-i", "work/joined.mp4", "-i", mp3]
+    if have_music:
+        cmd += ["-i", music]
+
     if have_captions:
         style = (f"FontName={FONT},FontSize=70,Bold=1,PrimaryColour=&H0000F0FF,"
                  "OutlineColour=&H00000000,Outline=6,Alignment=2,MarginV=420")
-        cmd += ["-vf", f"subtitles=work/captions.srt:original_size=1080x1920:force_style='{style}'"]
-    cmd += ["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        video_chain = ("[0:v]subtitles=work/captions.srt:original_size=1080x1920:"
+                       f"force_style='{style}'[vv]")
+    else:
+        video_chain = "[0:v]null[vv]"
+
+    if have_music:
+        audio_chain = ("[1:a]volume=1.0[va];[2:a]volume=0.14[ma];"
+                       "[va][ma]amix=inputs=2:duration=first:normalize=0[aa]")
+    else:
+        audio_chain = "[1:a]anull[aa]"
+
+    cmd += ["-filter_complex", video_chain + ";" + audio_chain,
+            "-map", "[vv]", "-map", "[aa]", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k", "-shortest", final]
     run(cmd)
 
