@@ -1,20 +1,37 @@
 import asyncio
+import math
 import os
 import random
 import re
 import subprocess
 import sys
 import time
+import traceback
 import urllib.parse
 
 import edge_tts
 import requests
+
+try:
+    import numpy as np
+    from PIL import Image, ImageDraw
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "pillow", "numpy"], check=True)
+    import numpy as np
+    from PIL import Image, ImageDraw
 
 VOICE = "ur-PK-AsadNeural"
 RATE = "+5%"
 FONT = "Noto Sans Arabic"
 NUM_CLIPS = 6
 MAX_MB = 80
+FPS = 30
+W, H = 1080, 1920
+SW, SH = 1350, 2400
+TRANS = 0.30
+BS = chr(92)
+RES = Image.Resampling.BICUBIC if hasattr(Image, "Resampling") else Image.BICUBIC
+LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 QUERIES = [
     "galaxy", "nebula", "black hole", "earth from space", "mars", "solar flare",
     "moon", "saturn", "jupiter", "supernova", "international space station",
@@ -71,15 +88,7 @@ async def make_voice(text, mp3_path):
     return cues
 
 
-def fmt(t):
-    ms = int(round(t * 1000))
-    h, ms = divmod(ms, 3600000)
-    m, ms = divmod(ms, 60000)
-    s, ms = divmod(ms, 1000)
-    return f"{h:02}:{m:02}:{s:02},{ms:03}"
-
-
-def write_captions(cues, path, group=3):
+def words_from_cues(cues):
     words = []
     for start, end, text in cues:
         ws = text.split()
@@ -89,12 +98,61 @@ def write_captions(cues, path, group=3):
             d = (end - start) * len(w) / total
             words.append((t, t + d, w))
             t += d
-    chunks = [words[i:i + group] for i in range(0, len(words), group)]
+    return words
+
+
+def ass_time(t):
+    t = max(t, 0)
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = t % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def write_ass(words, path, group=3):
+    # Word-by-word captions: the spoken word pops bigger and turns yellow.
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {W}\n"
+        f"PlayResY: {H}\n"
+        "WrapStyle: 2\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{FONT},78,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,7,0,2,60,60,420,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    clean = []
+    for s, e, w in words:
+        w = w.replace("{", "").replace("}", "").replace(BS, "")
+        if w:
+            clean.append((s, e, w))
+    chunks = [clean[i:i + group] for i in range(0, len(clean), group)]
+    white = "{" + BS + "c&H00FFFFFF&}"
+    pop = ("{" + BS + "c&H0000F0FF&" + BS + "fscx128" + BS + "fscy128" + BS +
+           "t(0,110," + BS + "fscx100" + BS + "fscy100)}")
+    lines = []
+    for n, chunk in enumerate(chunks):
+        next_start = chunks[n + 1][0][0] if n + 1 < len(chunks) else None
+        for i, (s, e, w) in enumerate(chunk):
+            if i + 1 < len(chunk):
+                end = chunk[i + 1][0]
+            elif next_start is not None:
+                end = next_start
+            else:
+                end = e + 0.25
+            if end <= s:
+                end = s + 0.05
+            parts = []
+            for j, (_, _, x) in enumerate(chunk):
+                parts.append((pop if j == i else white) + x)
+            lines.append(f"Dialogue: 0,{ass_time(s)},{ass_time(end)},Default,,0,0,0,,{' '.join(parts)}")
     with open(path, "w", encoding="utf-8") as f:
-        for n, c in enumerate(chunks):
-            end = chunks[n + 1][0][0] if n + 1 < len(chunks) else c[-1][1]
-            f.write(f"{n + 1}\n{fmt(c[0][0])} --> {fmt(end)}\n{' '.join(w[2] for w in c)}\n\n")
-    return len(chunks)
+        f.write(header + "\n".join(lines) + "\n")
+    return len(lines)
 
 
 def size_mb(url):
@@ -148,21 +206,7 @@ def gen_image(prompt, dest, seed):
     return False
 
 
-def motion(i, frames):
-    # Four different camera moves so the video does not feel like a slideshow.
-    cy = "ih/2-(ih/zoom/2)"
-    cx = "iw/2-(iw/zoom/2)"
-    kind = i % 4
-    if kind == 0:
-        return "min(1+0.0009*on,1.22)", cx, cy
-    if kind == 1:
-        return "max(1.22-0.0009*on,1)", cx, cy
-    if kind == 2:
-        return "1.2", f"(iw-iw/zoom)*on/{frames}", cy
-    return "1.2", f"(iw-iw/zoom)*(1-on/{frames})", cy
-
-
-def cartoon_segments(scenes, dur, rng):
+def generate_images(scenes, rng):
     images = []
     for i, prompt in enumerate(scenes[:NUM_CLIPS]):
         dest = f"work/img{i + 1}.jpg"
@@ -175,6 +219,24 @@ def cartoon_segments(scenes, dur, rng):
         time.sleep(3)
     if len(images) < 3:
         return None
+    return images
+
+
+def motion(i, frames):
+    cy = "ih/2-(ih/zoom/2)"
+    cx = "iw/2-(iw/zoom/2)"
+    kind = i % 4
+    if kind == 0:
+        return "min(1+0.0009*on,1.22)", cx, cy
+    if kind == 1:
+        return "max(1.22-0.0009*on,1)", cx, cy
+    if kind == 2:
+        return "1.2", f"(iw-iw/zoom)*on/{frames}", cy
+    return "1.2", f"(iw-iw/zoom)*(1-on/{frames})", cy
+
+
+def zoom_segments(images, dur, rng):
+    # Simple fallback look (slow zoom / pan on each picture).
     seg = dur / len(images)
     frames = int(seg * 30) + 2
     offset = rng.randint(0, 3)
@@ -223,6 +285,13 @@ def nasa_segments(dur, rng):
     return segs
 
 
+def concat_segments(segs, out_path):
+    with open("work/list.txt", "w") as f:
+        for s in segs:
+            f.write(f"file '{os.path.basename(s)}'\n")
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/list.txt", "-c", "copy", out_path])
+
+
 def make_music(dur, path):
     # A soft, original ambient pad made from simple tones (no copyright issues).
     d = f"{dur + 1:.2f}"
@@ -242,6 +311,230 @@ def make_music(dur, path):
     return True
 
 
+# ---------------------------------------------------------------- animation
+
+def draw_cosmo(mouth, blink):
+    # Cosmo, the mascot, drawn from simple shapes so he looks the same every time.
+    S = 680
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    ol = (25, 25, 60, 255)
+    # suit and shoulders
+    d.rounded_rectangle((90, 540, 590, 760), radius=90, fill=(245, 245, 250, 255), outline=ol, width=12)
+    d.rectangle((150, 610, 530, 650), fill=(255, 140, 40, 255))
+    # helmet glass
+    d.ellipse((60, 40, 620, 600), fill=(190, 225, 255, 255))
+    # face
+    d.ellipse((130, 110, 550, 530), fill=(228, 176, 130, 255), outline=ol, width=10)
+    # hair
+    d.pieslice((140, 100, 540, 340), 180, 360, fill=(60, 40, 35, 255), outline=ol, width=8)
+    # eyes
+    for cx in (265, 415):
+        if blink:
+            d.line((cx - 28, 305, cx + 28, 305), fill=ol, width=10)
+        else:
+            d.ellipse((cx - 26, 268, cx + 26, 340), fill=(40, 30, 40, 255))
+            d.ellipse((cx - 9, 280, cx + 7, 296), fill=(255, 255, 255, 255))
+    # cheeks
+    d.ellipse((185, 355, 240, 398), fill=(240, 130, 130, 255))
+    d.ellipse((440, 355, 495, 398), fill=(240, 130, 130, 255))
+    # mouth
+    cx, cy = 340, 430
+    if mouth == 0:
+        d.arc((cx - 48, cy - 34, cx + 48, cy + 28), 25, 155, fill=ol, width=9)
+    else:
+        h = 14 + mouth * 16
+        w = 40 + mouth * 6
+        d.ellipse((cx - w, cy - h // 2, cx + w, cy + h // 2), fill=(110, 25, 40, 255), outline=ol, width=7)
+        if mouth >= 2:
+            d.ellipse((cx - w // 2, cy + h // 8, cx + w // 2, cy + h // 2 - 4), fill=(235, 120, 130, 255))
+    # helmet outline and glare
+    d.ellipse((60, 40, 620, 600), outline=ol, width=14)
+    d.arc((100, 80, 330, 310), 200, 262, fill=(255, 255, 255, 255), width=18)
+    return im.resize((340, 340), LANCZOS)
+
+
+def build_sprites():
+    sprites = {}
+    for mouth in range(5):
+        for blink in (False, True):
+            sprites[(mouth, blink)] = draw_cosmo(mouth, blink)
+    return sprites
+
+
+def audio_levels(mp3, n_frames):
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", mp3, "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
+                         capture_output=True).stdout
+    a = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    spf = 16000.0 / FPS
+    rms = np.zeros(n_frames, dtype=np.float32)
+    for i in range(n_frames):
+        seg = a[int(i * spf):int((i + 1) * spf)]
+        if len(seg) > 0:
+            rms[i] = math.sqrt(float(np.mean(seg * seg)))
+    ref = float(np.percentile(rms, 95)) + 1e-6
+    env = np.clip(rms / ref, 0, 1.3)
+    env = np.convolve(env, np.ones(3) / 3.0, mode="same")
+    levels = np.where(env < 0.12, 0, np.clip((env * 4).astype(int) + 1, 1, 4))
+    return levels.astype(int)
+
+
+def prep_image(path):
+    im = Image.open(path).convert("RGB")
+    iw, ih = im.size
+    target = SW / SH
+    if iw / ih > target:
+        new_w = int(ih * target)
+        x = (iw - new_w) // 2
+        im = im.crop((x, 0, x + new_w, ih))
+    else:
+        new_h = int(iw / target)
+        y = (ih - new_h) // 2
+        im = im.crop((0, y, iw, y + new_h))
+    return im.resize((SW, SH), RES)
+
+
+def shot_params(kind, rng):
+    if kind == 0:
+        return (1.0, 1.22, 0.5, 0.5, rng.uniform(0.42, 0.58), rng.uniform(0.42, 0.58))
+    if kind == 1:
+        return (1.2, 1.2, 0.35, 0.5, 0.65, 0.5)
+    if kind == 2:
+        return (1.25, 1.0, rng.uniform(0.42, 0.58), 0.5, 0.5, 0.5)
+    if kind == 3:
+        return (1.2, 1.2, 0.65, 0.5, 0.35, 0.5)
+    return (1.18, 1.18, 0.5, 0.38, 0.5, 0.62)
+
+
+def sparkle(draw, x, y, r, color):
+    q = r * 0.25
+    draw.polygon([(x, y - r), (x + q, y - q), (x + r, y), (x + q, y + q),
+                  (x, y + r), (x - q, y + q), (x - r, y), (x - q, y - q)], fill=color)
+
+
+def animate(images, dur, mp3, rng, out_path):
+    n_frames = int(dur * FPS) + 1
+    cache = {}
+
+    def src(path):
+        if path not in cache:
+            cache[path] = prep_image(path)
+        return cache[path]
+
+    n_shots = len(images) * 2
+    step = dur / n_shots
+    shots = []
+    for i, path in enumerate(images):
+        for part in range(2):
+            kind = rng.choice([0, 2]) if part == 0 else rng.choice([1, 3, 4])
+            k = len(shots)
+            length = step + TRANS if k < n_shots - 1 else step + 0.5
+            shots.append({"img": src(path), "start": k * step, "length": length,
+                          "p": shot_params(kind, rng)})
+    cycle = ["push_left", "push_up", "fade"]
+    trans = [None]
+    changes = 0
+    for k in range(1, n_shots):
+        if k % 2 == 1:
+            trans.append("fade")
+        else:
+            trans.append(cycle[changes % 3])
+            changes += 1
+
+    def shot_frame(k, t):
+        s = shots[k]
+        u = (t - s["start"]) / s["length"]
+        u = min(max(u, 0.0), 1.0)
+        z0, z1, cx0, cy0, cx1, cy1 = s["p"]
+        z = z0 + (z1 - z0) * u
+        cx = (cx0 + (cx1 - cx0) * u) * SW
+        cy = (cy0 + (cy1 - cy0) * u) * SH
+        w = SW / z
+        h = SH / z
+        x0 = min(max(cx - w / 2, 0), SW - w)
+        y0 = min(max(cy - h / 2, 0), SH - h)
+        return s["img"].resize((W, H), RES, box=(x0, y0, x0 + w, y0 + h))
+
+    stars = []
+    for _ in range(45):
+        stars.append((rng.uniform(0, W), rng.uniform(0, H), rng.uniform(5, 11),
+                      rng.uniform(0, 6.28), rng.uniform(1.5, 4.0), rng.uniform(8, 30)))
+    comets = []
+    for c in range(int(dur / 5.5) + 1):
+        comets.append((2.0 + c * 5.5 + rng.uniform(-0.5, 0.5), rng.uniform(500, 1080), rng.uniform(100, 500)))
+
+    sprites = build_sprites()
+    levels = audio_levels(mp3, n_frames)
+
+    log = open("work/ffmpeg_anim.log", "w")
+    proc = subprocess.Popen(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-an", "-c:v", "libx264",
+         "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p", out_path],
+        stdin=subprocess.PIPE, stderr=log)
+    try:
+        for f in range(n_frames):
+            t = f / FPS
+            k = min(int(t / step), n_shots - 1)
+            cur = shot_frame(k, t)
+            if k > 0 and t < shots[k]["start"] + TRANS:
+                a = (t - shots[k]["start"]) / TRANS
+                a = min(max(a, 0.0), 1.0)
+                a = a * a * (3 - 2 * a)
+                prev = shot_frame(k - 1, t)
+                tr = trans[k]
+                if tr == "push_left":
+                    frame = Image.new("RGB", (W, H))
+                    off = int(a * W)
+                    frame.paste(prev, (-off, 0))
+                    frame.paste(cur, (W - off, 0))
+                elif tr == "push_up":
+                    frame = Image.new("RGB", (W, H))
+                    off = int(a * H)
+                    frame.paste(prev, (0, -off))
+                    frame.paste(cur, (0, H - off))
+                else:
+                    frame = Image.blend(prev, cur, a)
+            else:
+                frame = cur
+
+            draw = ImageDraw.Draw(frame)
+            # twinkling stars
+            for (sx, sy, sr, ph, sp, drift) in stars:
+                tw = 0.5 + 0.5 * math.sin(t * sp + ph)
+                if tw > 0.25:
+                    sparkle(draw, sx, (sy - t * drift) % H, sr * tw, (255, 246, 205))
+            # comets
+            for (cs, cx0, cy0) in comets:
+                p = (t - cs) / 1.1
+                if 0 <= p <= 1.1:
+                    for i in range(24):
+                        q = p - i * 0.012
+                        if q < 0:
+                            break
+                        px = cx0 - 1500 * q
+                        py = cy0 + 820 * q
+                        r = 15 * (1 - i / 24.0) + 2
+                        col = (255 - i * 6, 255 - i * 4, 255)
+                        draw.ellipse((px - r, py - r, px + r, py + r), fill=col)
+            # Cosmo talks along with the voice
+            lvl = int(levels[f])
+            blink = (t % 3.4) < 0.13
+            sprite = sprites[(lvl, blink)]
+            bx = int(36 + 6 * math.sin(t * 2.3))
+            by = int(1000 + 10 * math.sin(t * 5.0))
+            frame.paste(sprite, (bx, by), sprite)
+
+            proc.stdin.write(frame.tobytes())
+    finally:
+        proc.stdin.close()
+    code = proc.wait()
+    log.close()
+    if code != 0:
+        raise RuntimeError("ffmpeg failed: " + open("work/ffmpeg_anim.log").read()[-1500:])
+    print("Animated video frames:", n_frames)
+
+
 def main(script_path):
     name = os.path.splitext(os.path.basename(script_path))[0]
     os.makedirs("work", exist_ok=True)
@@ -259,39 +552,41 @@ def main(script_path):
     print("Voice seconds:", round(dur, 1))
 
     have_captions = False
-    if cues:
-        n = write_captions(cues, "work/captions.srt")
+    words = words_from_cues(cues) if cues else []
+    if words:
+        n = write_ass(words, "work/captions.ass")
         have_captions = n > 0
     print("Caption cues:", len(cues))
 
     rng = random.Random(name)
-    segs = None
+    joined = "work/joined.mp4"
+    done = False
     if scenes:
-        segs = cartoon_segments(scenes, dur, rng)
-        if segs is None:
+        images = generate_images(scenes, rng)
+        if images:
+            try:
+                animate(images, dur, mp3, rng, joined)
+                done = True
+            except Exception as e:
+                print("Animation renderer failed, using simple zoom look:", repr(e))
+                traceback.print_exc()
+                concat_segments(zoom_segments(images, dur, rng), joined)
+                done = True
+        else:
             print("Cartoon images failed, falling back to NASA footage")
-    if segs is None:
-        segs = nasa_segments(dur, rng)
-
-    with open("work/list.txt", "w") as f:
-        for s in segs:
-            f.write(f"file '{os.path.basename(s)}'\n")
-    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/list.txt", "-c", "copy",
-         "work/joined.mp4"])
+    if not done:
+        concat_segments(nasa_segments(dur, rng), joined)
 
     music = "work/music.wav"
     have_music = make_music(dur, music)
 
     final = f"out/{name}.mp4"
-    cmd = ["ffmpeg", "-y", "-i", "work/joined.mp4", "-i", mp3]
+    cmd = ["ffmpeg", "-y", "-i", joined, "-i", mp3]
     if have_music:
         cmd += ["-i", music]
 
     if have_captions:
-        style = (f"FontName={FONT},FontSize=70,Bold=1,PrimaryColour=&H0000F0FF,"
-                 "OutlineColour=&H00000000,Outline=6,Alignment=2,MarginV=420")
-        video_chain = ("[0:v]subtitles=work/captions.srt:original_size=1080x1920:"
-                       f"force_style='{style}'[vv]")
+        video_chain = "[0:v]subtitles=work/captions.ass[vv]"
     else:
         video_chain = "[0:v]null[vv]"
 
