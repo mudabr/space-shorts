@@ -20,9 +20,11 @@ except ImportError:
     import numpy as np
     from PIL import Image, ImageDraw
 
-VOICE = "ur-PK-AsadNeural"
+VOICE_UR = "ur-PK-AsadNeural"
+VOICE_EN = "en-US-AndrewNeural"
 RATE = "+5%"
-FONT = "Noto Sans Arabic"
+FONT_UR = "Noto Sans Arabic"
+FONT_EN = "Noto Sans"
 NUM_CLIPS = 6
 MAX_MB = 80
 FPS = 30
@@ -74,8 +76,8 @@ def read_script(path):
     return title, " ".join(body.split()), tags, scenes
 
 
-async def make_voice(text, mp3_path):
-    comm = edge_tts.Communicate(text, VOICE, rate=RATE, boundary="WordBoundary")
+async def make_voice(text, mp3_path, voice):
+    comm = edge_tts.Communicate(text, voice, rate=RATE, boundary="WordBoundary")
     cues = []
     with open(mp3_path, "wb") as f:
         async for ch in comm.stream():
@@ -109,7 +111,7 @@ def ass_time(t):
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def write_ass(words, path, group=3):
+def write_ass(words, path, font, size, group=3):
     # Word-by-word captions: the spoken word pops bigger and turns yellow.
     header = (
         "[Script Info]\n"
@@ -121,7 +123,7 @@ def write_ass(words, path, group=3):
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{FONT},78,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,7,0,2,60,60,420,1\n\n"
+        f"Style: Default,{font},{size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,7,0,2,60,60,420,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -545,8 +547,16 @@ def main(script_path):
     print("Words:", len(body.split()))
     print("Scene prompts:", len(scenes))
 
+    # English by default; Urdu script in the text switches to the Urdu voice and font.
+    is_urdu = any(0x0600 <= ord(c) <= 0x06FF for c in body)
+    if is_urdu:
+        voice, font, size = VOICE_UR, FONT_UR, 78
+    else:
+        voice, font, size = VOICE_EN, FONT_EN, 84
+    print("Language:", "Urdu" if is_urdu else "English", "| voice:", voice)
+
     mp3 = f"work/{name}.mp3"
-    cues = asyncio.run(make_voice(body, mp3))
+    cues = asyncio.run(make_voice(body, mp3, voice))
     dur = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                      "-of", "csv=p=0", mp3]).strip())
     print("Voice seconds:", round(dur, 1))
@@ -554,7 +564,7 @@ def main(script_path):
     have_captions = False
     words = words_from_cues(cues) if cues else []
     if words:
-        n = write_ass(words, "work/captions.ass")
+        n = write_ass(words, "work/captions.ass", font, size)
         have_captions = n > 0
     print("Caption cues:", len(cues))
 
