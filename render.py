@@ -14,11 +14,11 @@ import requests
 
 try:
     import numpy as np
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFilter
 except ImportError:
     subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "pillow", "numpy"], check=True)
     import numpy as np
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFilter
 
 VOICE_UR = "ur-PK-AsadNeural"
 VOICE_EN = "en-US-AndrewNeural"
@@ -29,19 +29,22 @@ NUM_CLIPS = 6
 MAX_MB = 80
 FPS = 30
 W, H = 1080, 1920
-SW, SH = 1350, 2400
+GEN_W, GEN_H = 1296, 2304
+SW, SH = 1296, 2304
 TRANS = 0.30
 BS = chr(92)
 RES = Image.Resampling.BICUBIC if hasattr(Image, "Resampling") else Image.BICUBIC
 LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+SHARPEN = ImageFilter.UnsharpMask(radius=1.6, percent=65, threshold=2)
 QUERIES = [
     "galaxy", "nebula", "black hole", "earth from space", "mars", "solar flare",
     "moon", "saturn", "jupiter", "supernova", "international space station",
     "hubble", "stars", "comet", "aurora", "sun", "milky way", "webb telescope",
 ]
 
-STYLE = ("flat 2D cartoon illustration, thick black outlines, bright vivid colors, "
-         "simple friendly shapes, animated infographic style, space theme, "
+STYLE = ("children's picture book illustration, clean flat vector art, smooth bold outlines, "
+         "bright saturated colors, soft gradient space background, one clear subject in the center, "
+         "simple uncluttered composition, crisp sharp details, cute friendly characters, "
          "no text, no letters, no words, no watermark")
 
 
@@ -192,10 +195,10 @@ def nasa_clip(query, dest, used):
 def gen_image(prompt, dest, seed):
     q = urllib.parse.quote(f"{prompt}, {STYLE}")
     url = (f"https://image.pollinations.ai/prompt/{q}"
-           f"?width=1080&height=1920&nologo=true&model=flux&seed={seed}")
+           f"?width={GEN_W}&height={GEN_H}&nologo=true&model=flux&seed={seed}")
     for attempt in range(3):
         try:
-            r = requests.get(url, timeout=180)
+            r = requests.get(url, timeout=240)
             ctype = r.headers.get("content-type", "")
             if r.status_code == 200 and ctype.startswith("image") and len(r.content) > 20000:
                 with open(dest, "wb") as f:
@@ -393,7 +396,9 @@ def prep_image(path):
         new_h = int(iw / target)
         y = (ih - new_h) // 2
         im = im.crop((0, y, iw, y + new_h))
-    return im.resize((SW, SH), RES)
+    if im.size != (SW, SH):
+        im = im.resize((SW, SH), RES)
+    return im
 
 
 def shot_params(kind, rng):
@@ -499,6 +504,9 @@ def animate(images, dur, mp3, rng, out_path):
                     frame = Image.blend(prev, cur, a)
             else:
                 frame = cur
+
+            # gentle sharpening so the cartoon edges look crisp
+            frame = frame.filter(SHARPEN)
 
             draw = ImageDraw.Draw(frame)
             # twinkling stars
