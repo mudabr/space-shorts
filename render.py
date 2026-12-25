@@ -48,11 +48,19 @@ STYLE = ("children's picture book illustration, clean flat vector art, smooth bo
          "no text, no letters, no words, no watermark")
 
 
+def report_error(message):
+    # Shows up as a GitHub annotation on the failed run, so the cause is easy to find.
+    text = " ".join(str(message).split())[:900]
+    text = text.replace("%", "%25").replace(chr(13), "%0D").replace(chr(10), "%0A")
+    print("::error title=Video build failed::" + text)
+
+
 def run(args):
     r = subprocess.run(args, capture_output=True, text=True)
     if r.returncode != 0:
         print("COMMAND FAILED:", " ".join(args)[:300])
         print(r.stderr[-2500:])
+        report_error("COMMAND FAILED: " + " ".join(args)[:200] + " | " + r.stderr[-500:])
         sys.exit(1)
     return r.stdout
 
@@ -273,6 +281,7 @@ def nasa_segments(dur, rng):
             print("Clip search failed for", q, e)
     if len(clips) < 3:
         print("Not enough clips downloaded")
+        report_error("Not enough NASA clips downloaded")
         sys.exit(1)
 
     seg = dur / len(clips)
@@ -564,7 +573,19 @@ def main(script_path):
     print("Language:", "Urdu" if is_urdu else "English", "| voice:", voice)
 
     mp3 = f"work/{name}.mp3"
-    cues = asyncio.run(make_voice(body, mp3, voice))
+    cues = None
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            cues = asyncio.run(make_voice(body, mp3, voice))
+            break
+        except Exception as e:
+            last_error = e
+            print("Voice attempt", attempt, "failed:", repr(e))
+            time.sleep(10)
+    if cues is None:
+        report_error("Voice step failed: " + repr(last_error))
+        sys.exit(1)
     dur = float(run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                      "-of", "csv=p=0", mp3]).strip())
     print("Voice seconds:", round(dur, 1))
@@ -630,4 +651,11 @@ if __name__ == "__main__":
     if len(sys.argv) < 2 or not sys.argv[1]:
         print("Usage: python render.py scripts/NAME.txt")
         sys.exit(1)
-    main(sys.argv[1])
+    try:
+        main(sys.argv[1])
+    except SystemExit:
+        raise
+    except Exception as e:
+        traceback.print_exc()
+        report_error(type(e).__name__ + ": " + str(e))
+        sys.exit(1)
